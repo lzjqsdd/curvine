@@ -17,18 +17,14 @@ use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
 use crate::session::FuseResponse;
 use crate::{err_fuse, FuseResult};
-use curvine_common::fs::{StateReader, StateWriter};
+use bytes::BytesMut;
+use curvine_fs_api::{StateReader, StateWriter};
 use std::future::Future;
-use tokio_util::bytes::BytesMut;
 
 pub trait FileSystem: Send + Sync + 'static {
-    fn init(&self, op: Init<'_>) -> impl Future<Output = FuseResult<fuse_init_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn init(&self, op: Init<'_>) -> impl Future<Output = FuseResult<fuse_init_out>> + Send;
 
-    fn lookup(&self, op: Lookup<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn lookup(&self, op: Lookup<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send;
 
     fn get_xattr(&self, op: GetXAttr<'_>) -> impl Future<Output = FuseResult<BytesMut>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -46,9 +42,11 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
-    fn get_attr(&self, op: GetAttr<'_>) -> impl Future<Output = FuseResult<fuse_attr_out>> + Send {
+    fn ioctl(&self, op: Ioctl<'_>) -> impl Future<Output = FuseResult<BytesMut>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
+
+    fn get_attr(&self, op: GetAttr<'_>) -> impl Future<Output = FuseResult<fuse_attr_out>> + Send;
 
     fn set_attr(&self, op: SetAttr<'_>) -> impl Future<Output = FuseResult<fuse_attr_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -62,9 +60,7 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
-    fn stat_fs(&self, op: StatFs<'_>) -> impl Future<Output = FuseResult<fuse_kstatfs>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn stat_fs(&self, op: StatFs<'_>) -> impl Future<Output = FuseResult<fuse_kstatfs>> + Send;
 
     fn mkdir(&self, op: MkDir<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -92,14 +88,10 @@ pub trait FileSystem: Send + Sync + 'static {
     fn read(
         &self,
         op: Read<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
-    fn open(&self, op: Open<'_>) -> impl Future<Output = FuseResult<fuse_open_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn open(&self, op: Open<'_>) -> impl Future<Output = FuseResult<fuse_open_out>> + Send;
 
     fn create(&self, op: Create<'_>) -> impl Future<Output = FuseResult<fuse_create_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -108,38 +100,31 @@ pub trait FileSystem: Send + Sync + 'static {
     fn write(
         &self,
         op: Write<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
+    /// Do not return `ENOSYS`: Linux treats it as success and stops sending
+    /// `FLUSH` requests for this mount. A close can then appear successful
+    /// even though pending writes were not flushed.
     fn flush(
         &self,
         op: Flush<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn release(
         &self,
         op: Release<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn mk_nod(&self, op: MkNod<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
-    fn forget(&self, op: Forget<'_>) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn forget(&self, op: Forget<'_>) -> impl Future<Output = FuseResult<()>> + Send;
 
-    fn batch_forget(&self, op: BatchForget<'_>) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn batch_forget(&self, op: BatchForget<'_>) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn unlink(&self, op: Unlink<'_>) -> impl Future<Output = FuseResult<()>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -157,17 +142,39 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
+    /// `renameat2(2)` with flags; default ENOSYS like `rename`.
+    fn rename2(&self, op: Rename2<'_>) -> impl Future<Output = FuseResult<()>> + Send {
+        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
+    }
+
+    /// `fsync(2)`/`fdatasync(2)` on a directory fd; default no-op.
+    fn fsync_dir(&self, _op: FSyncDir<'_>) -> impl Future<Output = FuseResult<()>> + Send {
+        async move { Ok(()) }
+    }
+
+    /// The kernel's teardown signal, sent synchronously on a clean umount and
+    /// awaiting an (empty) reply. Curvine performs its real unmount cleanup
+    /// out-of-band via `FuseSession` (which calls `unmount()`), so `destroy`
+    /// only acknowledges with an empty reply and deliberately does NOT call
+    /// `unmount()` here, to avoid a double unmount.
+    fn destroy(&self, _op: Destroy<'_>) -> impl Future<Output = FuseResult<()>> + Send {
+        async move { Ok(()) }
+    }
+
+    /// Best-effort fallback for an interrupt whose target is no longer present
+    /// in the dispatcher's pending-request map.
     fn interrupt(&self, _op: Interrupt<'_>) -> impl Future<Output = FuseResult<()>> + Send {
         async move { Ok(()) }
     }
 
+    /// Do not return `ENOSYS`: Linux treats it as success and stops sending
+    /// `FSYNC` requests for this mount. Applications can then see a successful
+    /// `fsync(2)` or `fdatasync(2)` without the filesystem making the writes durable.
     fn fsync(
         &self,
         op: FSync<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn symlink(&self, op: Symlink<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }

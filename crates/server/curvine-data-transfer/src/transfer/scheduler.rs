@@ -1,0 +1,1805 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::SchedulingPriority;
+use crate::common::UfsFactory;
+use crate::transfer::{
+    is_store_unavailable_error, transfer_failure_message, TaskDispatchContext, TaskPayloadBuilder,
+    TransferPlannedTasks, TransferPlanner, TransferRequeueUpdate, TransferStore,
+    TransferTaskStateUpdate,
+};
+use curvine_config::TransferConf;
+use curvine_error::FsError;
+use curvine_error::FsResult;
+use curvine_model::{
+    summarize_transfer_tasks, TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease,
+    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, WorkerInfo,
+};
+use curvine_runtime::common::LocalTime;
+use curvine_runtime::runtime::RpcRuntime;
+use futures::stream::{self, StreamExt, TryStreamExt};
+use log::{debug, error, info, warn};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
+
+/// Delay between two ticks of a scheduler worker loop.
+const SCHEDULER_TICK_INTERVAL: Duration = Duration::from_millis(200);
+
+use crate::transfer::{ClusterMetadataCache, TransferMetrics};
+
+const TRANSFER_CLEANUP_INTERVAL_MS: u64 = 60_000;
+
+/// Upper bound on purge rounds per scheduler tick. Each round removes up to
+/// `cleanup_batch_size()` jobs, so one tick drains at most
+/// `MAX_CLEANUP_ROUNDS * cleanup_batch_size()` terminal jobs and leaves the rest
+/// to the next tick. Without the loop a backlog only shrank by one batch every
+/// tick, which is a memory leak in slow motion for the embedded store sharing
+/// the master heap.
+const MAX_CLEANUP_ROUNDS: usize = 16;
+
+pub struct TransferScheduler<S> {
+    store: Arc<S>,
+    planner: TransferPlanner,
+    cache: ClusterMetadataCache,
+    factory: Arc<UfsFactory>,
+    owner: String,
+    report_endpoints: Vec<String>,
+    conf: TransferConf,
+    worker_cursor: Arc<AtomicUsize>,
+    admission_turn: Arc<AtomicBool>,
+    last_cleanup_ms: Arc<AtomicU64>,
+}
+
+impl<S> Clone for TransferScheduler<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            planner: self.planner.clone(),
+            cache: self.cache.clone(),
+            factory: self.factory.clone(),
+            owner: self.owner.clone(),
+            report_endpoints: self.report_endpoints.clone(),
+            conf: self.conf.clone(),
+            worker_cursor: self.worker_cursor.clone(),
+            admission_turn: self.admission_turn.clone(),
+            last_cleanup_ms: self.last_cleanup_ms.clone(),
+        }
+    }
+}
+
+/// Completion signal shared by the worker loops of one scheduler generation.
+///
+/// Each loop reports its exit; the last one flips the flag so a host can wait
+/// for the whole generation to drain instead of racing with it.
+struct WorkerCompletion {
+    remaining: AtomicUsize,
+    stopped: watch::Sender<bool>,
+}
+
+impl WorkerCompletion {
+    fn new(workers: usize) -> Arc<Self> {
+        let (stopped, _rx) = watch::channel(false);
+        Arc::new(Self {
+            remaining: AtomicUsize::new(workers),
+            stopped,
+        })
+    }
+
+    fn worker_exited(&self) {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // `send_replace` keeps the flag readable even when the host has
+            // not subscribed yet (or dropped its receiver).
+            self.stopped.send_replace(true);
+        }
+    }
+
+    fn stopped(&self) -> watch::Receiver<bool> {
+        self.stopped.subscribe()
+    }
+}
+
+/// Handle to one running generation of scheduler worker loops.
+///
+/// Dropping the handle does not stop the workers: it only stops the caller from
+/// observing their completion, which is what a host that never demotes the
+/// scheduler wants.
+pub struct SchedulerRun {
+    stop: Arc<AtomicBool>,
+    stopped: tokio::sync::Mutex<watch::Receiver<bool>>,
+}
+
+impl SchedulerRun {
+    /// Asks every worker loop of this generation to stop after its current tick.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// True once this generation has been asked to stop, whether or not its
+    /// worker loops have finished the current tick. A supervisor must keep
+    /// draining a stopping generation no matter what the write gate says, so it
+    /// needs to distinguish "running and idle" from "running its last tick".
+    pub fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Waits for every worker loop of this generation to exit, giving up after
+    /// `timeout`. Returns false when the deadline elapsed first, so the caller
+    /// can at least log the overlap instead of hanging the host.
+    pub async fn wait_stopped(&self, timeout: Duration) -> bool {
+        let wait = async {
+            let mut stopped = self.stopped.lock().await;
+            loop {
+                let done = *stopped.borrow();
+                if done {
+                    return;
+                }
+                // Senders gone without the flag set means no worker is left.
+                if stopped.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
+    }
+}
+
+impl<S> TransferScheduler<S>
+where
+    S: TransferStore,
+{
+    pub fn new(
+        store: Arc<S>,
+        planner: TransferPlanner,
+        cache: ClusterMetadataCache,
+        factory: Arc<UfsFactory>,
+        owner: String,
+        report_endpoints: Vec<String>,
+        conf: TransferConf,
+    ) -> Self {
+        Self {
+            store,
+            planner,
+            cache,
+            factory,
+            owner,
+            report_endpoints,
+            conf,
+            worker_cursor: Arc::new(AtomicUsize::new(0)),
+            admission_turn: Arc::new(AtomicBool::new(true)),
+            last_cleanup_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Spawns the scheduler worker loops and returns a handle to this
+    /// generation.
+    ///
+    /// The loops only exit after `stop` is set, but a loop may be in the middle
+    /// of a tick (dispatch, lease renewal) when that happens. Hosts that gate
+    /// the scheduler on leadership must wait for [`SchedulerRun::wait_stopped`]
+    /// before starting a new generation, otherwise a demoted generation can
+    /// finish a tick after leadership moved on.
+    pub fn start(
+        self,
+        rt: Arc<curvine_runtime::runtime::Runtime>,
+        stop: Arc<AtomicBool>,
+    ) -> SchedulerRun {
+        let workers = self.conf.scheduler_workers();
+        let completion = WorkerCompletion::new(workers);
+        for index in 0..workers {
+            let scheduler = self.clone();
+            let stop = stop.clone();
+            let completion = completion.clone();
+            rt.spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Err(err) = scheduler.run_once().await {
+                        warn!("transfer scheduler worker {} tick failed: {}", index, err);
+                    }
+                    tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
+                }
+                completion.worker_exited();
+            });
+        }
+        SchedulerRun {
+            stop,
+            stopped: tokio::sync::Mutex::new(completion.stopped()),
+        }
+    }
+
+    pub(crate) async fn run_once(&self) -> FsResult<()> {
+        let now_ms = now_ms();
+        self.cleanup_terminal_transfers(now_ms)?;
+        let (active, executing) = self.transfer_counts()?;
+        self.record_job_counts(active, executing);
+        let Some(lease) = self.store.acquire_runnable_transfer_with_priority(
+            &self.owner,
+            duration_ms(self.conf.lease_timeout),
+            now_ms,
+            self.conf.max_executing_transfers(),
+            next_scheduling_priority(&self.conf, &self.admission_turn),
+        )?
+        else {
+            record_metric(|metrics| metrics.inc_acquire("empty"));
+            return Ok(());
+        };
+        record_metric(|metrics| metrics.inc_acquire("ok"));
+
+        let Some(job) = self.store.get_transfer(&lease.job_id)? else {
+            record_metric(|metrics| metrics.inc_acquire("missing_job"));
+            return Ok(());
+        };
+
+        if job.cancel_requested {
+            self.cancel_transfer(&job, &lease).await?;
+            return Ok(());
+        }
+
+        match job.state {
+            TransferState::Pending | TransferState::Planning => {
+                self.plan_transfer(job, lease).await?;
+            }
+            TransferState::Dispatching => {
+                self.dispatch_pending_tasks(job, lease).await?;
+            }
+            TransferState::Running => {
+                self.check_running_transfer(job, lease).await?;
+            }
+            TransferState::Canceling => {
+                self.cancel_transfer(&job, &lease).await?;
+            }
+            TransferState::Completed
+            | TransferState::Failed
+            | TransferState::Canceled
+            | TransferState::PartialSuccess => {}
+        }
+        Ok(())
+    }
+
+    fn transfer_counts(&self) -> FsResult<(u64, u64)> {
+        Ok((
+            self.store.count_active_transfers()?,
+            self.store.count_executing_transfers()?,
+        ))
+    }
+
+    fn record_job_counts(&self, active: u64, executing: u64) {
+        if let Ok(metrics) = TransferMetrics::get() {
+            metrics.set_job_counts(active, executing);
+        }
+    }
+
+    fn cleanup_terminal_transfers(&self, now_ms: i64) -> FsResult<()> {
+        let now = now_ms.max(0) as u64;
+        let last = self.last_cleanup_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < TRANSFER_CLEANUP_INTERVAL_MS {
+            return Ok(());
+        }
+        if self
+            .last_cleanup_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let retention_ms =
+            i64::try_from(self.conf.terminal_retention.as_millis()).unwrap_or(i64::MAX);
+        let older_than = now_ms.saturating_sub(retention_ms);
+        let batch = self.conf.cleanup_batch_size();
+        let mut purged = 0;
+        for _ in 0..MAX_CLEANUP_ROUNDS {
+            let removed = self.store.purge_terminal_transfers(older_than, batch)?;
+            purged += removed;
+            if removed < batch {
+                break;
+            }
+        }
+        if purged >= MAX_CLEANUP_ROUNDS * batch {
+            // The backlog outran this tick: run the next cleanup immediately
+            // instead of waiting for the full interval.
+            self.last_cleanup_ms.store(0, Ordering::Relaxed);
+        }
+        if purged > 0 {
+            if let Ok(metrics) = TransferMetrics::get() {
+                metrics.inc_cleanup_purged(purged);
+            }
+            info!(
+                "purged {} terminal transfer jobs older than {}",
+                purged, older_than
+            );
+        }
+        Ok(())
+    }
+
+    async fn plan_transfer(&self, job: TransferJobRecord, lease: TransferLease) -> FsResult<()> {
+        if !self.transition(
+            &job,
+            &lease,
+            &[TransferState::Pending, TransferState::Planning],
+            TransferState::Planning,
+            "planning transfer",
+        )? {
+            record_metric(|metrics| metrics.inc_planning(job.kind.as_str(), "stale"));
+            return Ok(());
+        }
+
+        // A big directory can list for far longer than one lease. Renew it
+        // while planning (same owner/epoch for the whole plan), otherwise the
+        // job is re-acquired with a new epoch and the plan is discarded,
+        // restarting the listing from scratch.
+        let mut plan_fut = Box::pin(self.planner.plan(&job));
+        let renew_every = planning_renew_interval(self.conf.lease_timeout);
+        let mut renew = tokio::time::interval(renew_every);
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        renew.tick().await; // the first tick is immediate
+        let planned = loop {
+            tokio::select! {
+                res = &mut plan_fut => break res,
+                _ = renew.tick() => {
+                    match self.store.get_transfer(&lease.job_id) {
+                        Ok(Some(current))
+                            if planning_should_continue(
+                                current.state,
+                                current.cancel_requested,
+                            ) => {}
+                        Ok(Some(_)) => {
+                            info!(
+                                "stop planning transfer {} because it is no longer planning or was canceled",
+                                lease.job_id
+                            );
+                            return Ok(());
+                        }
+                        Ok(None) => return Ok(()),
+                        Err(err) => {
+                            // A transient store error must not discard a plan
+                            // that still owns a valid lease. Retry on the next
+                            // tick; persist_planned_tasks remains fenced.
+                            warn!(
+                                "planning transfer {} could not re-read its lease: {}; retrying",
+                                lease.job_id, err
+                            );
+                            continue;
+                        }
+                    }
+                    match self.store.renew_lease(
+                        &lease.job_id,
+                        lease.run_id,
+                        &lease.owner,
+                        lease.lease_epoch,
+                        duration_ms(self.conf.lease_timeout),
+                        now_ms(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(
+                                "planning transfer {} lost its lease (owner {} epoch {})",
+                                lease.job_id, lease.owner, lease.lease_epoch
+                            );
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            warn!(
+                                "planning transfer {} could not renew its lease: {}; retrying",
+                                lease.job_id, err
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        drop(plan_fut);
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(err @ FsError::InProgress(_)) => {
+                record_metric(|metrics| metrics.inc_planning(job.kind.as_str(), "retry"));
+                let now = now_ms();
+                let requeued = self.store.requeue_transfer(TransferRequeueUpdate {
+                    job_id: job.job_id.clone(),
+                    run_id: job.run_id,
+                    owner: lease.owner.clone(),
+                    lease_epoch: lease.lease_epoch,
+                    message: format!("planning delayed: {}", err),
+                    next_attempt_at_ms: now.saturating_add(PLANNING_REQUEUE_DELAY_MS),
+                    now_ms: now,
+                })?;
+                if requeued {
+                    info!(
+                        "transfer state requeue job_id={} run_id={} kind={:?} tenant={} owner={} lease_epoch={} state={:?} next_attempt_at_ms={} reason={}",
+                        job.job_id,
+                        job.run_id,
+                        job.kind,
+                        job.tenant,
+                        lease.owner,
+                        lease.lease_epoch,
+                        job.state,
+                        now.saturating_add(PLANNING_REQUEUE_DELAY_MS),
+                        err
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                record_metric(|metrics| metrics.inc_planning(job.kind.as_str(), "failure"));
+                self.fail_transfer(
+                    &job,
+                    &lease,
+                    &[TransferState::Planning],
+                    transfer_failure_message(job.kind, &job.source_path, &job.target_path, &err),
+                )?;
+                return Err(err);
+            }
+        };
+
+        if let Some(cv_metadata_epoch) = planned.cv_metadata_epoch {
+            let updated = self.store.set_transfer_cv_metadata_epoch(
+                &job.job_id,
+                job.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                cv_metadata_epoch,
+                now_ms(),
+            )?;
+            if !updated {
+                warn!(
+                    "stop planning export transfer {} because cv metadata epoch {} could not be persisted",
+                    job.job_id, cv_metadata_epoch
+                );
+                return Ok(());
+            }
+        }
+
+        if planned.tasks.is_empty() {
+            let message = format!(
+                "incremental transfer complete: skipped_files={} skipped_size={}",
+                planned.skipped_files, planned.skipped_size
+            );
+            let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: lease.owner.clone(),
+                lease_epoch: lease.lease_epoch,
+                tasks: Vec::new(),
+                total_files: 0,
+                total_size: 0,
+                skipped_files: planned.skipped_files as u64,
+                skipped_size: planned.skipped_size,
+                message: message.clone(),
+                now_ms: now_ms(),
+            })?;
+            if !persisted {
+                warn!(
+                    "stop completing transfer {} because owner {} lease epoch {} is stale",
+                    job.job_id, lease.owner, lease.lease_epoch
+                );
+                return Ok(());
+            }
+            self.transition(
+                &job,
+                &lease,
+                &[TransferState::Dispatching],
+                TransferState::Completed,
+                &message,
+            )?;
+            record_metric(|metrics| {
+                metrics.inc_planning(job.kind.as_str(), "empty");
+                metrics.inc_terminal("completed", "empty");
+            });
+            info!(
+                "transfer {} completed with no file tasks: skipped_files={} skipped_size={}",
+                job.job_id, planned.skipped_files, planned.skipped_size
+            );
+            return Ok(());
+        }
+
+        let task_count = planned.tasks.len();
+        let total_size = planned.total_size;
+        let skipped_files = planned.skipped_files;
+        let skipped_size = planned.skipped_size;
+        let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            tasks: planned.tasks,
+            total_files: task_count as u64,
+            total_size,
+            skipped_files: skipped_files as u64,
+            skipped_size,
+            message: format!(
+                "planned total_size={total_size} skipped_files={skipped_files} skipped_size={skipped_size}"
+            ),
+            now_ms: now_ms(),
+        })?;
+        if !persisted {
+            warn!(
+                "stop planning transfer {} because owner {} lease epoch {} is stale",
+                job.job_id, lease.owner, lease.lease_epoch
+            );
+            return Ok(());
+        }
+        debug!(
+            "transfer {} planned: source={}, target={}",
+            job.job_id, job.source_path, job.target_path
+        );
+        record_metric(|metrics| {
+            metrics.inc_planning(job.kind.as_str(), "success");
+            metrics.inc_dispatch("planned_tasks", task_count);
+        });
+
+        self.dispatch_pending_tasks(job, lease).await
+    }
+
+    async fn dispatch_pending_tasks(
+        &self,
+        job: TransferJobRecord,
+        lease: TransferLease,
+    ) -> FsResult<()> {
+        let mut dispatched = 0usize;
+        loop {
+            if self.cancel_requested(&job, &lease).await? {
+                return Ok(());
+            }
+            let tasks = self.store.claim_pending_tasks(
+                &job.job_id,
+                job.run_id,
+                self.conf.planning_batch_size(),
+            )?;
+            if tasks.is_empty() {
+                break;
+            }
+
+            let started = match self.dispatch_batch(&job, &lease, tasks).await {
+                Ok(started) => started,
+                Err(err) => {
+                    record_metric(|metrics| metrics.inc_dispatch("failure", 1));
+                    if is_store_unavailable_error(&err) {
+                        warn!(
+                            "pause dispatching transfer {} because transfer store is unavailable: {}",
+                            job.job_id, err
+                        );
+                        return Err(err);
+                    }
+                    self.fail_transfer(
+                        &job,
+                        &lease,
+                        &[TransferState::Dispatching],
+                        transfer_failure_message(
+                            job.kind,
+                            &job.source_path,
+                            &job.target_path,
+                            &err,
+                        ),
+                    )?;
+                    return Err(err);
+                }
+            };
+            dispatched += started;
+            record_metric(|metrics| metrics.inc_dispatch("started", started));
+            if started == 0 {
+                record_metric(|metrics| metrics.inc_dispatch("not_started", 1));
+                break;
+            }
+            let renewed = self.store.renew_lease(
+                &lease.job_id,
+                lease.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                duration_ms(self.conf.lease_timeout),
+                now_ms(),
+            )?;
+            record_metric(|metrics| {
+                metrics.inc_lease_renew(if renewed { "success" } else { "stale" })
+            });
+            if !renewed {
+                warn!(
+                    "stop dispatching transfer {} because owner {} lease epoch {} is stale",
+                    lease.job_id, lease.owner, lease.lease_epoch
+                );
+                return Ok(());
+            }
+        }
+
+        if self.cancel_requested(&job, &lease).await? {
+            return Ok(());
+        }
+        if dispatched == 0
+            && !self
+                .store
+                .claim_pending_tasks(&job.job_id, job.run_id, 1)?
+                .is_empty()
+            && !self.store.has_failed_tasks(&job.job_id, job.run_id)?
+            && self
+                .store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Running, 1)?
+                .is_empty()
+            && self
+                .store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Stale, 1)?
+                .is_empty()
+        {
+            // Keep pending rows untouched and release the fenced lease after one tick.
+            self.store.renew_lease(
+                &lease.job_id,
+                lease.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                duration_ms(SCHEDULER_TICK_INTERVAL),
+                now_ms(),
+            )?;
+            return Ok(());
+        }
+        let _ = self.transition(
+            &job,
+            &lease,
+            &[TransferState::Dispatching],
+            TransferState::Running,
+            format!("dispatched {} tasks", dispatched),
+        )?;
+        Ok(())
+    }
+
+    async fn cancel_requested(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+    ) -> FsResult<bool> {
+        let Some(current) = self.store.get_transfer(&job.job_id)? else {
+            return Ok(false);
+        };
+        if current.run_id != job.run_id || !current.cancel_requested {
+            return Ok(false);
+        }
+        self.cancel_transfer(&current, lease).await?;
+        Ok(true)
+    }
+
+    async fn dispatch_batch(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+        tasks: Vec<TransferTaskRecord>,
+    ) -> FsResult<usize> {
+        let kind = self.planner.task_type(job.kind)?;
+        let workers = match self.cache.live_workers_for_task(kind) {
+            Ok(workers) => workers,
+            Err(err) => {
+                // This diagnostic must not mutate Pending rows or their claim order.
+                debug!(
+                    "keep transfer tasks pending because no worker supports {}: job={} err={}",
+                    job.kind.as_str(),
+                    job.job_id,
+                    err
+                );
+                return Ok(0);
+            }
+        };
+        let build_payload = self.planner.prepare_task_payload(job)?;
+        let limit = self.conf.worker_dispatch_concurrency();
+
+        let started = stream::iter(tasks.into_iter().map(|task| {
+            let worker = self.choose_worker(&workers);
+            let store = self.store.clone();
+            let factory = self.factory.clone();
+            let cache = self.cache.clone();
+            let build_payload = &build_payload;
+            let owner = lease.owner.clone();
+            let lease_epoch = lease.lease_epoch;
+            let report_endpoints = self.report_endpoints.clone();
+            let task_stale_timeout_ms = duration_ms(self.conf.task_stale_timeout);
+            async move {
+                dispatch_one(DispatchTaskRequest {
+                    store,
+                    factory,
+                    cache,
+                    build_payload,
+                    kind,
+                    owner,
+                    lease_epoch,
+                    task,
+                    worker,
+                    report_endpoints,
+                    task_stale_timeout_ms,
+                })
+                .await
+            }
+        }))
+        .buffer_unordered(limit)
+        .try_collect::<Vec<_>>()
+        .await?;
+        Ok(started.into_iter().filter(|value| *value).count())
+    }
+
+    async fn check_running_transfer(
+        &self,
+        job: TransferJobRecord,
+        lease: TransferLease,
+    ) -> FsResult<()> {
+        let now = now_ms();
+        self.probe_stale_running_tasks(&job, now).await?;
+        let _ = self.store.mark_stale_attempts(
+            &job.job_id,
+            job.run_id,
+            &lease.owner,
+            lease.lease_epoch,
+            now,
+            self.conf.task_probe_concurrency(),
+        )?;
+        // Recover all Stale tasks (newly marked + orphan leftovers from CAS races).
+        let stale_tasks = self.store.list_tasks_by_state(
+            &job.job_id,
+            job.run_id,
+            TransferTaskState::Stale,
+            self.conf.task_probe_concurrency(),
+        )?;
+        for task in stale_tasks {
+            if task.retry_count as usize > self.conf.task_max_retries {
+                if !self.store.update_task_state(TransferTaskStateUpdate {
+                    job_id: task.job_id.clone(),
+                    run_id: task.run_id,
+                    owner: lease.owner.clone(),
+                    lease_epoch: lease.lease_epoch,
+                    task_id: task.task_id.clone(),
+                    from_states: vec![TransferTaskState::Stale],
+                    state: TransferTaskState::Failed,
+                    message: "transfer task did not report progress before the retry limit was reached; check Transfer worker health".to_string(),
+                    now_ms: now,
+                })? {
+                    return Ok(());
+                }
+                self.finish_failed_transfer(&job, &lease).await?;
+                record_metric(|metrics| metrics.inc_stale_retry("exhausted"));
+                return Ok(());
+            }
+            if !self.store.update_task_state(TransferTaskStateUpdate {
+                job_id: task.job_id.clone(),
+                run_id: task.run_id,
+                owner: lease.owner.clone(),
+                lease_epoch: lease.lease_epoch,
+                task_id: task.task_id.clone(),
+                from_states: vec![TransferTaskState::Stale],
+                state: TransferTaskState::Pending,
+                message: "retry stale task attempt".to_string(),
+                now_ms: now,
+            })? {
+                return Ok(());
+            }
+            record_metric(|metrics| metrics.inc_stale_retry("scheduled"));
+        }
+
+        if self.store.has_failed_tasks(&job.job_id, job.run_id)? {
+            self.finish_failed_transfer(&job, &lease).await?;
+            return Ok(());
+        }
+
+        if !self
+            .store
+            .claim_pending_tasks(&job.job_id, job.run_id, 1)?
+            .is_empty()
+        {
+            self.transition(
+                &job,
+                &lease,
+                &[TransferState::Running],
+                TransferState::Dispatching,
+                "redispatch stale tasks",
+            )?;
+            self.dispatch_pending_tasks(job, lease).await?;
+            return Ok(());
+        }
+
+        if self.store.has_recoverable_tasks(&job.job_id, job.run_id)? {
+            let renewed = self.store.renew_lease(
+                &lease.job_id,
+                lease.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                duration_ms(self.conf.lease_timeout),
+                now,
+            )?;
+            record_metric(|metrics| {
+                metrics.inc_lease_renew(if renewed { "success" } else { "stale" })
+            });
+        } else {
+            let _ = self.transition(
+                &job,
+                &lease,
+                &[TransferState::Running],
+                TransferState::Completed,
+                "all tasks completed",
+            )?;
+            record_metric(|metrics| metrics.inc_terminal("completed", "all_tasks_completed"));
+        }
+        Ok(())
+    }
+
+    async fn probe_stale_running_tasks(&self, job: &TransferJobRecord, now: i64) -> FsResult<()> {
+        let tasks = self.store.list_stale_running_tasks(
+            &job.job_id,
+            job.run_id,
+            now,
+            self.conf.task_probe_concurrency(),
+        )?;
+        let workers = self.cache.live_workers();
+        for task in tasks {
+            let worker = match &workers {
+                Ok(workers) => workers
+                    .iter()
+                    .find(|worker| {
+                        worker.worker_id() == task.worker_id
+                            && worker.worker_session_id == task.worker_session_id
+                    })
+                    .cloned(),
+                Err(err) => {
+                    self.defer_stale_task_retry(
+                        &task,
+                        now,
+                        "cluster worker snapshot unavailable",
+                        err,
+                    )?;
+                    continue;
+                }
+            };
+            let Some(worker) = worker else {
+                continue;
+            };
+            let client = match self.factory.get_worker_client(&worker.address).await {
+                Ok(client) => client,
+                Err(err) => {
+                    self.defer_stale_task_retry(&task, now, "cannot connect to worker", &err)?;
+                    continue;
+                }
+            };
+            let response = match client
+                .query_transfer_task(
+                    &task.job_id,
+                    task.run_id,
+                    &task.task_id,
+                    task.attempt_id,
+                    &task.worker_session_id,
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    self.defer_stale_task_retry(
+                        &task,
+                        now,
+                        "worker did not answer task probe",
+                        &err,
+                    )?;
+                    continue;
+                }
+            };
+            if !response.found {
+                continue;
+            }
+            if let Err(err) = super::service::validate_result_fields(
+                response.result_inline.as_deref(),
+                response.result_ref.as_deref(),
+                response.result_size,
+            ) {
+                warn!("Ignoring invalid task result in worker probe: {}", err);
+                continue;
+            }
+            let report = TransferTaskReport {
+                job_id: task.job_id,
+                run_id: task.run_id,
+                task_id: task.task_id,
+                attempt_id: task.attempt_id,
+                worker_id: task.worker_id,
+                worker_session_id: task.worker_session_id,
+                state: transfer_task_state(response.state),
+                progress: TransferProgress {
+                    loaded_size: response.progress.loaded_size,
+                    total_size: response.progress.total_size,
+                    update_time: response.progress.update_time,
+                    message: response.progress.message,
+                    ..Default::default()
+                },
+                result_inline: response.result_inline,
+                result_ref: response.result_ref,
+                result_size: response.result_size,
+                now_ms: now,
+                stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+            };
+            let _ = self.store.update_task_report(report)?;
+        }
+        Ok(())
+    }
+
+    fn defer_stale_task_retry(
+        &self,
+        task: &TransferTaskRecord,
+        now: i64,
+        reason: &str,
+        err: &impl std::fmt::Display,
+    ) -> FsResult<()> {
+        let mut progress = task.progress.clone();
+        progress.message =
+            "worker status is temporarily unavailable; preserving the current attempt before retry"
+                .to_string();
+        progress.update_time = now;
+        let deferred = self.store.update_task_report(TransferTaskReport {
+            job_id: task.job_id.clone(),
+            run_id: task.run_id,
+            task_id: task.task_id.clone(),
+            attempt_id: task.attempt_id,
+            worker_id: task.worker_id,
+            worker_session_id: task.worker_session_id.clone(),
+            state: TransferTaskState::Running,
+            progress,
+            result_inline: None,
+            result_ref: None,
+            result_size: None,
+            now_ms: now,
+            stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+        })?;
+        if deferred {
+            debug!(
+                "defer stale transfer task retry because {}: job={} run={} task={} attempt={} worker_id={} worker_session={} err={}",
+                reason,
+                task.job_id,
+                task.run_id,
+                task.task_id,
+                task.attempt_id,
+                task.worker_id,
+                task.worker_session_id,
+                err,
+            );
+        }
+        Ok(())
+    }
+
+    async fn cancel_transfer(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+    ) -> FsResult<()> {
+        self.stop_recoverable_tasks(job, lease, "transfer canceled")
+            .await?;
+        if self.store.has_recoverable_tasks(&job.job_id, job.run_id)? {
+            let renewed = self.store.renew_lease(
+                &lease.job_id,
+                lease.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                duration_ms(self.conf.lease_timeout),
+                now_ms(),
+            )?;
+            record_metric(|metrics| {
+                metrics.inc_lease_renew(if renewed { "success" } else { "stale" })
+            });
+            return Ok(());
+        }
+
+        let transitioned = self.transition(
+            job,
+            lease,
+            &[TransferState::Canceling],
+            TransferState::Canceled,
+            "transfer canceled",
+        )?;
+        if transitioned {
+            record_metric(|metrics| metrics.inc_terminal("canceled", "cancel_requested"));
+        }
+        Ok(())
+    }
+
+    async fn finish_failed_transfer(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+    ) -> FsResult<()> {
+        self.stop_recoverable_tasks(job, lease, "transfer stopped after a task failed")
+            .await?;
+        if self.store.has_recoverable_tasks(&job.job_id, job.run_id)? {
+            let renewed = self.store.renew_lease(
+                &lease.job_id,
+                lease.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                duration_ms(self.conf.lease_timeout),
+                now_ms(),
+            )?;
+            record_metric(|metrics| {
+                metrics.inc_lease_renew(if renewed { "success" } else { "stale" })
+            });
+            return Ok(());
+        }
+        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
+        let summary = summarize_transfer_tasks(&tasks, now_ms());
+        let state = if summary.counts.completed > 0 {
+            TransferState::PartialSuccess
+        } else {
+            TransferState::Failed
+        };
+        let message = if state == TransferState::PartialSuccess {
+            format!(
+                "{}; {} file(s) completed and remain cached",
+                summary.progress.message, summary.counts.completed
+            )
+        } else {
+            summary.progress.message
+        };
+        if self.transition(job, lease, &[TransferState::Running], state, message)? {
+            record_metric(|metrics| {
+                metrics.inc_terminal(
+                    if state == TransferState::PartialSuccess {
+                        "partial_success"
+                    } else {
+                        "failed"
+                    },
+                    "task_failed",
+                )
+            });
+        }
+        Ok(())
+    }
+
+    async fn stop_recoverable_tasks(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+        message: &str,
+    ) -> FsResult<()> {
+        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
+        let mut workers = HashSet::new();
+        let now = now_ms();
+        for task in tasks {
+            if !matches!(
+                task.state,
+                TransferTaskState::Pending | TransferTaskState::Running | TransferTaskState::Stale
+            ) {
+                continue;
+            }
+            if task.state == TransferTaskState::Pending
+                || task.state == TransferTaskState::Stale
+                || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
+            {
+                let _ = self.store.update_task_state(TransferTaskStateUpdate {
+                    job_id: task.job_id.clone(),
+                    run_id: task.run_id,
+                    owner: lease.owner.clone(),
+                    lease_epoch: lease.lease_epoch,
+                    task_id: task.task_id,
+                    from_states: vec![task.state],
+                    state: TransferTaskState::Canceled,
+                    message: message.to_string(),
+                    now_ms: now,
+                })?;
+            } else if task.worker_id != 0 {
+                workers.insert((task.worker_id, task.worker_session_id));
+            }
+        }
+
+        let live_workers = match self.cache.live_workers() {
+            Ok(workers) => workers,
+            Err(err) => {
+                warn!(
+                    "cancel transfer {} without live worker snapshot: {}",
+                    job.job_id, err
+                );
+                Vec::new()
+            }
+        };
+        for worker in live_workers {
+            if workers.contains(&(worker.worker_id(), worker.worker_session_id.clone())) {
+                match self.factory.get_worker_client(&worker.address).await {
+                    Ok(client) => {
+                        if let Err(err) = client.cancel_job(&job.job_id).await {
+                            warn!(
+                                "cancel transfer {} on worker {} failed: {}",
+                                job.job_id, worker, err
+                            );
+                        }
+                    }
+                    Err(err) => warn!("connect worker {} for cancel failed: {}", worker, err),
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn choose_worker(&self, workers: &[WorkerInfo]) -> WorkerInfo {
+        let index = self.worker_cursor.fetch_add(1, Ordering::Relaxed) % workers.len();
+        workers[index].clone()
+    }
+
+    fn transition(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+        from_states: &[TransferState],
+        to_state: TransferState,
+        message: impl Into<String>,
+    ) -> FsResult<bool> {
+        let message = message.into();
+        let updated = self.store.update_transfer_state(TransferStateUpdate {
+            job_id: lease.job_id.clone(),
+            run_id: lease.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            from_states: from_states.to_vec(),
+            to_state,
+            message: message.clone(),
+            now_ms: now_ms(),
+        })?;
+        if updated {
+            info!(
+                "transfer state transition job_id={} run_id={} kind={:?} tenant={} owner={} lease_epoch={} from={:?} to={:?} message={}",
+                lease.job_id,
+                lease.run_id,
+                job.kind,
+                job.tenant,
+                lease.owner,
+                lease.lease_epoch,
+                from_states,
+                to_state,
+                message
+            );
+        }
+        Ok(updated)
+    }
+
+    fn fail_transfer(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+        from_states: &[TransferState],
+        message: impl Into<String>,
+    ) -> FsResult<()> {
+        let message = message.into();
+        error!("transfer {} failed: {}", job.job_id, message);
+        let _ = self.transition(job, lease, from_states, TransferState::Failed, message)?;
+        record_metric(|metrics| metrics.inc_terminal("failed", "error"));
+        Ok(())
+    }
+}
+
+struct DispatchTaskRequest<'a, S> {
+    store: Arc<S>,
+    factory: Arc<UfsFactory>,
+    cache: ClusterMetadataCache,
+    build_payload: &'a TaskPayloadBuilder,
+    kind: TransferKind,
+    owner: String,
+    lease_epoch: u64,
+    task: TransferTaskRecord,
+    worker: WorkerInfo,
+    report_endpoints: Vec<String>,
+    task_stale_timeout_ms: i64,
+}
+
+async fn dispatch_one<S>(request: DispatchTaskRequest<'_, S>) -> FsResult<bool>
+where
+    S: TransferStore,
+{
+    let DispatchTaskRequest {
+        store,
+        factory,
+        cache,
+        build_payload,
+        kind,
+        owner,
+        lease_epoch,
+        task,
+        worker,
+        report_endpoints,
+        task_stale_timeout_ms,
+    } = request;
+    let now = now_ms();
+    let attempt_id = task.attempt_id.saturating_add(1);
+    let client = match factory.get_worker_client(&worker.address).await {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(
+                "connect worker for transfer task failed before submit; retry in next scheduler tick: job={} run={} task={} attempt={} worker_id={} worker_session={} source={} target={} err={}",
+                task.job_id,
+                task.run_id,
+                task.task_id,
+                attempt_id,
+                worker.worker_id(),
+                worker.worker_session_id,
+                task.source_path,
+                task.target_path,
+                err
+            );
+            return Ok(false);
+        }
+    };
+    // Local encoding errors must not leave an attempt marked as running.
+    let request = build_payload(&TaskDispatchContext {
+        task: &task,
+        worker: &worker,
+        attempt_id,
+        now_ms: now,
+        report_endpoints: &report_endpoints,
+    })?;
+    let started = store.start_task_attempt(TaskAttemptStart {
+        job_id: task.job_id.clone(),
+        run_id: task.run_id,
+        owner: owner.clone(),
+        lease_epoch,
+        task_id: task.task_id.clone(),
+        attempt_id,
+        worker_id: worker.worker_id(),
+        worker_session_id: worker.worker_session_id.clone(),
+        report_target_json: serde_json::to_string(&report_endpoints)
+            .map_err(|_| FsError::common("Unable to prepare transfer report endpoints"))?,
+        now_ms: now,
+        stale_deadline_at: now.saturating_add(task_stale_timeout_ms),
+    })?;
+    if !started {
+        return Ok(false);
+    }
+
+    match client.submit_task_response(request).await {
+        Ok(response) if response.accepted.unwrap_or(true) => Ok(true),
+        Ok(response) => {
+            let reason = response.reject_reason.unwrap_or_default();
+            // A full queue is backpressure: a healthy worker answers it for every
+            // task of a claimed batch, so it must not look like a failure.
+            let retryable = response.retryable.unwrap_or(false);
+            if retryable {
+                debug!(
+                    "worker has no queue room for transfer task, requeueing: job={} task={} worker_id={} reason={}",
+                    task.job_id,
+                    task.task_id,
+                    worker.worker_id(),
+                    reason
+                );
+            } else {
+                warn!(
+                    "worker rejected transfer task before accepting it: job={} run={} task={} attempt={} worker_id={} worker_session={} source={} target={} reason={}",
+                    task.job_id,
+                    task.run_id,
+                    task.task_id,
+                    attempt_id,
+                    worker.worker_id(),
+                    worker.worker_session_id,
+                    task.source_path,
+                    task.target_path,
+                    reason
+                );
+            }
+            if !store.update_task_state(TransferTaskStateUpdate {
+                job_id: task.job_id.clone(),
+                run_id: task.run_id,
+                owner,
+                lease_epoch,
+                task_id: task.task_id.clone(),
+                from_states: vec![TransferTaskState::Running],
+                state: TransferTaskState::Pending,
+                message: format!("worker rejected task before accept: {}", reason),
+                now_ms: now_ms(),
+            })? {
+                return Ok(false);
+            }
+            if response.unsupported_kind.unwrap_or(false) {
+                cache.reject_worker_kind(worker.worker_id(), &worker.worker_session_id, kind);
+                return Ok(false);
+            }
+            // A queue-full answer is backpressure, not a sick worker: the task
+            // goes back to Pending for the next scheduler tick, while the worker
+            // stays dispatchable. Excluding it would drop a healthy worker from
+            // both dispatch and stale-task probing until the session changes.
+            if retryable {
+                return Ok(false);
+            }
+
+            if let Err(err) = cache.refresh().await {
+                warn!(
+                    "refresh cluster metadata after worker rejection failed: {}",
+                    err
+                );
+            }
+            cache.remove_worker_session(worker.worker_id(), &worker.worker_session_id);
+            Ok(false)
+        }
+        Err(err) => {
+            warn!(
+                "submit transfer task returned an error after attempt start; keep running and let query/stale recovery decide final state: job={} run={} task={} attempt={} worker_id={} worker_session={} source={} target={} err={}",
+                task.job_id,
+                task.run_id,
+                task.task_id,
+                attempt_id,
+                worker.worker_id(),
+                worker.worker_session_id,
+                task.source_path,
+                task.target_path,
+                err
+            );
+            Ok(true)
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    LocalTime::mills() as i64
+}
+
+fn duration_ms(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn transfer_task_state(state: i32) -> TransferTaskState {
+    match state {
+        1 => TransferTaskState::Pending,
+        2 => TransferTaskState::Running,
+        3 => TransferTaskState::Completed,
+        4 => TransferTaskState::Failed,
+        5 => TransferTaskState::Canceled,
+        6 => TransferTaskState::Stale,
+        _ => TransferTaskState::Failed,
+    }
+}
+
+fn record_metric(f: impl FnOnce(&TransferMetrics)) {
+    if let Ok(metrics) = TransferMetrics::get() {
+        f(metrics);
+    }
+}
+
+fn next_scheduling_priority(
+    conf: &TransferConf,
+    admission_turn: &AtomicBool,
+) -> SchedulingPriority {
+    if !conf.enable_fair_scheduling {
+        SchedulingPriority::Legacy
+    } else if admission_turn.fetch_xor(true, Ordering::Relaxed) {
+        SchedulingPriority::Admission
+    } else {
+        SchedulingPriority::Maintenance
+    }
+}
+
+fn planning_should_continue(state: TransferState, cancel_requested: bool) -> bool {
+    state == TransferState::Planning && !cancel_requested
+}
+
+fn planning_renew_interval(lease_timeout: Duration) -> Duration {
+    // Renew at a third of the lease. Do not round up to seconds: a configured
+    // subsecond lease must be renewed before it expires.
+    Duration::from_millis((duration_ms(lease_timeout) / 3).max(1) as u64)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduling_flag_defaults_to_legacy_and_shares_enabled_turns() {
+        let mut conf = TransferConf::default();
+        let turn = Arc::new(AtomicBool::new(true));
+        let other_scheduler = turn.clone();
+        assert_eq!(
+            next_scheduling_priority(&conf, &turn),
+            SchedulingPriority::Legacy
+        );
+        assert_eq!(
+            next_scheduling_priority(&conf, &other_scheduler),
+            SchedulingPriority::Legacy
+        );
+        conf.enable_fair_scheduling = true;
+        assert_eq!(
+            next_scheduling_priority(&conf, &turn),
+            SchedulingPriority::Admission
+        );
+        assert_eq!(
+            next_scheduling_priority(&conf, &other_scheduler),
+            SchedulingPriority::Maintenance
+        );
+        conf.enable_fair_scheduling = false;
+        assert_eq!(
+            next_scheduling_priority(&conf, &turn),
+            SchedulingPriority::Legacy
+        );
+        conf.enable_fair_scheduling = true;
+        assert_eq!(
+            next_scheduling_priority(&conf, &turn),
+            SchedulingPriority::Admission
+        );
+    }
+
+    fn generation(stop: Arc<AtomicBool>, completion: &WorkerCompletion) -> SchedulerRun {
+        SchedulerRun {
+            stop,
+            stopped: tokio::sync::Mutex::new(completion.stopped()),
+        }
+    }
+
+    #[test]
+    fn unsupported_kind_requeues_and_excludes_only_that_kind_for_the_session() {
+        use crate::transfer::{
+            cluster_cache::ClusterSnapshot, ClusterMetadataCache, MemoryTransferStore,
+        };
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::{MountInfo, TransferProgress, TransferTaskRecord, WorkerStatus};
+        use curvine_net::net::NetUtils;
+        use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::{Message, MessageBuilder};
+        use curvine_rpc::server::{RpcServer, ServerConf};
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        struct RejectUnsupported;
+
+        impl MessageHandler for RejectUnsupported {
+            type Error = FsError;
+
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                let request: SubmitTaskRequest = msg.parse_header()?;
+                Ok(MessageBuilder::success_with_header(
+                    msg,
+                    SubmitTaskResponse {
+                        task_id: request.task_command.len().to_string(),
+                        accepted: Some(false),
+                        reject_reason: Some("unsupported task kind".to_string()),
+                        retryable: Some(false),
+                        unsupported_kind: Some(true),
+                    },
+                )
+                .build())
+            }
+        }
+
+        struct RejectUnsupportedService;
+
+        impl HandlerService for RejectUnsupportedService {
+            type Item = RejectUnsupported;
+
+            fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
+                RejectUnsupported
+            }
+        }
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let server = RpcServer::with_rt(rt.clone(), server_conf, RejectUnsupportedService);
+        let mut listener = server.start();
+        rt.block_on(listener.wait_running()).unwrap();
+
+        let conf = ClusterConf::default();
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let worker_address = curvine_model::WorkerAddress {
+            worker_id: 7,
+            hostname: "127.0.0.1".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            rpc_port: port as u32,
+            web_port: 0,
+        };
+        let mut worker = WorkerInfo::new(worker_address.clone(), 1);
+        worker.worker_session_id = "session-a".to_string();
+        worker.status = WorkerStatus::Live;
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers: vec![worker.clone()],
+            updated_at: LocalTime::mills() as i64,
+        });
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let now = LocalTime::mills() as i64;
+        let job = TransferJobRecord {
+            job_key: "unsupported-kind-test".to_string(),
+            job_id: "unsupported-kind-job".to_string(),
+            run_id: 1,
+            kind: TransferKind::Export,
+            spec_version: 0,
+            spec_blob: Vec::new(),
+            source_path: "cv://source".to_string(),
+            target_path: "file:///target".to_string(),
+            command_json: String::new(),
+            mount_snapshot_json: serde_json::to_string(&MountInfo::default()).unwrap(),
+            secret_ref_json: String::new(),
+            cluster_snapshot_version: 1,
+            cv_metadata_epoch: None,
+            state: TransferState::Dispatching,
+            owner: "scheduler".to_string(),
+            lease_epoch: 1,
+            lease_expire_at: now + 60_000,
+            cancel_requested: false,
+            summary: TransferProgress::default(),
+            client_request_id: "unsupported-kind-request".to_string(),
+            submitter: "test".to_string(),
+            tenant: "test".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        store
+            .insert_tasks(vec![TransferTaskRecord {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                task_id: "unsupported-kind-task".to_string(),
+                attempt_id: 0,
+                spec_blob: Vec::new(),
+                result_json: String::new(),
+                source_path: job.source_path.clone(),
+                target_path: job.target_path.clone(),
+                worker_id: 0,
+                worker_session_id: String::new(),
+                source_read_plan_json: String::new(),
+                report_target_json: String::new(),
+                state: TransferTaskState::Pending,
+                progress: TransferProgress::default(),
+                retry_count: 0,
+                attempt_started_at: 0,
+                last_report_at: 0,
+                stale_deadline_at: 0,
+                updated_at: now,
+            }])
+            .unwrap();
+
+        let task = store
+            .claim_pending_tasks(&job.job_id, job.run_id, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let build_payload: TaskPayloadBuilder = Box::new(|_| {
+            Ok(SubmitTaskRequest {
+                task_type: TransferKind::Export.into(),
+                task_command: Vec::new(),
+            })
+        });
+        let started = rt
+            .block_on(dispatch_one(DispatchTaskRequest {
+                store: store.clone(),
+                factory: factory.clone(),
+                cache: cache.clone(),
+                build_payload: &build_payload,
+                kind: TransferKind::Export,
+                owner: "scheduler".to_string(),
+                lease_epoch: 1,
+                task,
+                worker: worker.clone(),
+                report_endpoints: Vec::new(),
+                task_stale_timeout_ms: 60_000,
+            }))
+            .unwrap();
+        assert!(!started);
+
+        let task = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
+            .unwrap();
+        assert_eq!(task.len(), 1, "unsupported kind must be requeued");
+
+        let mut load_worker = worker.clone();
+        load_worker.worker_session_id = "session-a".to_string();
+        assert_eq!(
+            cache
+                .exclude_rejected_kind(vec![load_worker], TransferKind::Load)
+                .len(),
+            1,
+            "another kind must remain dispatchable on the same session"
+        );
+        assert!(
+            cache
+                .exclude_rejected_kind(vec![worker.clone()], TransferKind::Export)
+                .is_empty(),
+            "only the rejected kind must be excluded on the old session"
+        );
+        worker.worker_session_id = "session-b".to_string();
+        assert_eq!(
+            cache
+                .exclude_rejected_kind(vec![worker.clone()], TransferKind::Export)
+                .len(),
+            1,
+            "a replacement session must allow the rejected kind"
+        );
+
+        let mut heartbeat = curvine_proto::WorkerHeartbeatRequest {
+            transfer_task_submit: Some(true),
+            transfer_report_target: Some(true),
+            transfer_query_task: Some(true),
+            transfer_attempt_safe_output: Some(true),
+            transfer_source_read_plan: Some(true),
+            ..Default::default()
+        };
+        worker.transfer_capabilities =
+            curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
+        assert!(worker
+            .transfer_capabilities
+            .task_types
+            .contains(&TransferKind::Export));
+        heartbeat.transfer_task_types_explicit = Some(true);
+        heartbeat.transfer_task_types = vec![TransferKind::Load.into()];
+        worker.transfer_capabilities =
+            curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
+        let refresh = |worker| {
+            cache.set_snapshot_for_test(ClusterSnapshot {
+                version: 2,
+                mounts: vec![MountInfo::default()],
+                workers: vec![worker],
+                updated_at: now_ms(),
+            })
+        };
+        refresh(worker.clone());
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            curvine_config::LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache.clone(),
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        let lease = TransferLease {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: job.owner.clone(),
+            lease_epoch: job.lease_epoch,
+        };
+        let pending = store
+            .claim_pending_tasks(&job.job_id, job.run_id, 1)
+            .unwrap();
+        rt.block_on(scheduler.dispatch_pending_tasks(job.clone(), lease.clone()))
+            .unwrap();
+        assert_eq!(
+            store
+                .claim_pending_tasks(&job.job_id, job.run_id, 1)
+                .unwrap(),
+            pending
+        );
+        let deadline = store
+            .get_transfer(&job.job_id)
+            .unwrap()
+            .unwrap()
+            .lease_expire_at;
+        assert!(deadline <= now_ms() + duration_ms(SCHEDULER_TICK_INTERVAL));
+        worker.transfer_capabilities =
+            curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(
+                &curvine_proto::WorkerHeartbeatRequest {
+                    transfer_task_types_explicit: None,
+                    transfer_task_types: Vec::new(),
+                    ..heartbeat
+                },
+            );
+        refresh(worker);
+        assert_eq!(
+            cache
+                .live_workers_for_task(TransferKind::Export)
+                .unwrap()
+                .len(),
+            1
+        );
+        let renewed = store
+            .acquire_runnable_transfer(&job.owner, 60_000, deadline, 1)
+            .unwrap()
+            .unwrap();
+        rt.block_on(scheduler.dispatch_pending_tasks(job.clone(), renewed.clone()))
+            .unwrap();
+        let attempted = store
+            .claim_pending_tasks(&job.job_id, job.run_id, 1)
+            .unwrap();
+        assert!(
+            attempted[0].attempt_id > pending[0].attempt_id,
+            "capability refresh must trigger submission"
+        );
+        // Simulate recovery after the last pending task reached a terminal state.
+        let deadline = store
+            .get_transfer(&job.job_id)
+            .unwrap()
+            .unwrap()
+            .lease_expire_at;
+        let recovered = store
+            .acquire_runnable_transfer(&job.owner, 60_000, deadline, 1)
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .update_task_state(TransferTaskStateUpdate {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: job.owner.clone(),
+                lease_epoch: recovered.lease_epoch,
+                task_id: pending[0].task_id.clone(),
+                from_states: vec![TransferTaskState::Pending],
+                state: TransferTaskState::Completed,
+                message: "completed before restart".into(),
+                now_ms: now_ms(),
+            })
+            .unwrap());
+        rt.block_on(scheduler.dispatch_pending_tasks(job.clone(), recovered))
+            .unwrap();
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn generation_is_not_complete_until_every_worker_exits() {
+        let completion = WorkerCompletion::new(2);
+        let run = generation(Arc::new(AtomicBool::new(false)), &completion);
+
+        completion.worker_exited();
+        assert!(!run.wait_stopped(Duration::from_millis(30)).await);
+
+        completion.worker_exited();
+        assert!(run.wait_stopped(Duration::from_millis(30)).await);
+    }
+
+    #[tokio::test]
+    async fn generation_wait_is_woken_by_the_last_worker() {
+        let completion = WorkerCompletion::new(1);
+        let run = Arc::new(generation(Arc::new(AtomicBool::new(false)), &completion));
+        let waiter = run.clone();
+        let waiting =
+            tokio::spawn(async move { waiter.wait_stopped(Duration::from_secs(5)).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        completion.worker_exited();
+
+        assert!(waiting.await.expect("waiter task panicked"));
+    }
+
+    #[tokio::test]
+    async fn requesting_stop_sets_the_shared_flag() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let completion = WorkerCompletion::new(1);
+        let run = generation(stop.clone(), &completion);
+
+        run.request_stop();
+
+        assert!(stop.load(Ordering::Relaxed));
+        // The worker loop has not reported its exit yet, so the generation is
+        // still not observed as drained.
+        assert!(!run.wait_stopped(Duration::from_millis(30)).await);
+    }
+
+    #[test]
+    fn canceled_or_non_planning_jobs_stop_the_planner() {
+        assert!(planning_should_continue(TransferState::Planning, false));
+        assert!(!planning_should_continue(TransferState::Planning, true));
+        assert!(!planning_should_continue(TransferState::Canceling, false));
+        assert!(!planning_should_continue(TransferState::Running, false));
+    }
+
+    #[test]
+    fn subsecond_leases_renew_before_they_expire() {
+        assert_eq!(
+            planning_renew_interval(Duration::from_millis(500)),
+            Duration::from_millis(166)
+        );
+        assert_eq!(
+            planning_renew_interval(Duration::from_millis(2)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            planning_renew_interval(Duration::from_secs(120)),
+            Duration::from_secs(40)
+        );
+    }
+}
