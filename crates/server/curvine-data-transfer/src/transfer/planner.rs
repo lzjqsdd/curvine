@@ -1,0 +1,926 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::common::UfsFactory;
+use crate::job_worker_client::legacy_load_task_request;
+use crate::transfer::planner_registry::PlannerRegistry;
+use crate::transfer::{job_mount_snapshot, ClusterMetadataCache, MountSnapshot, TransferMetrics};
+use async_trait::async_trait;
+use curvine_client_core::file::CurvineFileSystem;
+use curvine_config::{ClientConf, LoadTransferDefaults};
+use curvine_core_error::err_box;
+use curvine_error::FsError;
+use curvine_error::FsResult;
+use curvine_fs_api::{FileSystem, Path};
+use curvine_model::ListOptions;
+use curvine_model::{
+    encode_task_envelope, FileStatus, MountInfo, TransferCommand, TransferJobInfo,
+    TransferJobRecord, TransferKind, TransferState, TransferTaskInfo, TransferTaskRecord,
+    TransferTaskReportInfo, TransferTaskState, WorkerInfo,
+};
+use curvine_proto::{SubmitTaskRequest, TaskEnvelopeProto};
+use curvine_runtime::common::LocalTime;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const CV_LIST_PAGE_SIZE: usize = 1_000;
+
+pub struct PlannedTransfer {
+    pub tasks: Vec<TransferTaskRecord>,
+    pub total_size: i64,
+    pub skipped_files: usize,
+    pub skipped_size: i64,
+    pub cv_metadata_epoch: Option<u64>,
+}
+
+/// Scheduler-selected attempt data, shared by both wire encodings.
+pub struct TaskDispatchContext<'a> {
+    pub task: &'a TransferTaskRecord,
+    pub worker: &'a WorkerInfo,
+    pub attempt_id: u64,
+    pub now_ms: i64,
+    pub report_endpoints: &'a [String],
+}
+
+/// Batch-scoped payload encoder prepared from the persisted job.
+pub type TaskPayloadBuilder =
+    Box<dyn Fn(&TaskDispatchContext<'_>) -> FsResult<SubmitTaskRequest> + Send + Sync>;
+
+#[async_trait]
+pub trait TransferPlannerPlugin: Send + Sync {
+    /// Kinds this implementation handles.
+    ///
+    /// A method (not an associated constant) so the registry can keep planners
+    /// behind `dyn TransferPlannerPlugin` while implementations still expose a
+    /// `const KINDS` for compile-time checks.
+    fn kinds(&self) -> &'static [TransferKind];
+
+    /// Apply kind-specific checks after the service validates command identity.
+    fn validate_options(&self, command: &TransferCommand) -> FsResult<()>;
+
+    fn validate_direction(
+        &self,
+        command: &TransferCommand,
+        source: &Path,
+        target: &Path,
+    ) -> FsResult<()>;
+
+    /// Select a mount for the submission, if this planner requires one.
+    fn submit_mount_snapshot(
+        &self,
+        _command: &TransferCommand,
+        _cache: &ClusterMetadataCache,
+    ) -> FsResult<Option<MountSnapshot>> {
+        Ok(None)
+    }
+
+    /// Opt in to legacy CV cache repair on an idempotent resubmission.
+    fn auto_repair_eligible(&self, _kind: TransferKind, _state: TransferState) -> bool {
+        false
+    }
+
+    /// Worker capability required to dispatch tasks from this planner.
+    fn task_type(&self, kind: TransferKind) -> TransferKind;
+
+    async fn plan(
+        &self,
+        job: &TransferJobRecord,
+        context: &PlannerContext,
+    ) -> FsResult<PlannedTransfer>;
+
+    /// Prepare a payload encoder once per batch. New kinds use the job's spec
+    /// version and the task's opaque spec bytes in the protobuf envelope.
+    fn prepare_task_payload(
+        &self,
+        job: &TransferJobRecord,
+        _context: &PlannerContext,
+    ) -> FsResult<TaskPayloadBuilder> {
+        let spec_version = job.spec_version;
+        let task_type = self.task_type(job.kind);
+        Ok(Box::new(move |dispatch| {
+            let task = dispatch.task;
+            let envelope = TaskEnvelopeProto {
+                job_id: task.job_id.clone(),
+                task_id: task.task_id.clone(),
+                run_id: task.run_id,
+                attempt_id: dispatch.attempt_id,
+                worker_id: Some(dispatch.worker.worker_id()),
+                worker_session_id: dispatch.worker.worker_session_id.clone(),
+                spec_version,
+                task_type: Some(task_type.into()),
+                // Even an empty versioned spec is explicitly present.
+                spec: Some(task.spec_blob.clone()),
+                report_endpoints: dispatch.report_endpoints.to_vec(),
+            };
+            Ok(SubmitTaskRequest {
+                task_type: task_type.into(),
+                task_command: encode_task_envelope(&envelope)?,
+            })
+        }))
+    }
+}
+
+/// Shared planning resources. Submission hooks do not require this context.
+pub struct PlannerContext {
+    master_fs: CurvineFileSystem,
+    factory: Arc<UfsFactory>,
+    cache: ClusterMetadataCache,
+    client_conf: ClientConf,
+    max_tasks_per_transfer: usize,
+    ufs_limiter: Arc<UfsEndpointLimiter>,
+    transfer_defaults: LoadTransferDefaults,
+}
+
+impl PlannerContext {
+    fn new(
+        master_fs: CurvineFileSystem,
+        factory: Arc<UfsFactory>,
+        cache: ClusterMetadataCache,
+        client_conf: ClientConf,
+        max_tasks_per_transfer: usize,
+        ufs_max_concurrency_per_endpoint: usize,
+        transfer_defaults: LoadTransferDefaults,
+    ) -> Self {
+        Self {
+            master_fs,
+            factory,
+            cache,
+            client_conf,
+            max_tasks_per_transfer,
+            ufs_limiter: Arc::new(UfsEndpointLimiter::new(ufs_max_concurrency_per_endpoint)),
+            transfer_defaults,
+        }
+    }
+
+    pub fn filesystem(&self) -> &CurvineFileSystem {
+        &self.master_fs
+    }
+
+    pub fn cluster_cache(&self) -> &ClusterMetadataCache {
+        &self.cache
+    }
+
+    async fn plan_load_export(&self, job: &TransferJobRecord) -> FsResult<PlannedTransfer> {
+        let mount = job_mount_snapshot(job, &self.cache)?;
+        self.plan_once(job, mount).await
+    }
+
+    async fn plan_once(
+        &self,
+        job: &TransferJobRecord,
+        mut mount: MountInfo,
+    ) -> FsResult<PlannedTransfer> {
+        // Transfer-service jobs are planned here, not by the master load planner,
+        // so the `[job]` transfer tuning has to be injected before the mount is
+        // handed to the UFS reader and to every task info.
+        self.transfer_defaults.apply(&mut mount.properties);
+        let command = transfer_command(job)?;
+        if job.kind == TransferKind::Load && !command.files.is_empty() {
+            return self.plan_file_list(job, mount, &command).await;
+        }
+        let source = Path::from_str(&job.source_path)?;
+        let target = Path::from_str(&job.target_path)?;
+        let source_status = self.get_status(&source, &mount).await?;
+        let incremental_load = job.kind == TransferKind::Load && !source.is_cv() && target.is_cv();
+        let target_status = if incremental_load {
+            self.get_optional_status(&target, &mount).await?
+        } else {
+            None
+        };
+        validate_transfer_target(&source_status, target_status.as_ref(), &target)?;
+        if source_status.is_dir && !incremental_load {
+            self.validate_directory_target(&target, &mount).await?;
+        }
+
+        let mut tasks = Vec::new();
+        let mut total_size = 0;
+        let mut skipped_files = 0;
+        let mut skipped_size = 0;
+        let mut stack = VecDeque::new();
+        stack.push_back((source_status, target_status));
+
+        let mut processed = 0usize;
+        while let Some((status, target_status)) = stack.pop_front() {
+            processed += 1;
+            if processed.is_multiple_of(256) {
+                // A flat directory can enqueue millions of entries without a
+                // real await; yield so the scheduler can renew the plan lease.
+                tokio::task::yield_now().await;
+            }
+            let path = Path::from_str(&status.path)?;
+            if status.is_dir {
+                let target_children = if incremental_load && target_status.is_some() {
+                    let target_path = append_relative_path(&source, &target, &path)?;
+                    let mut children = HashMap::new();
+                    for (index, status) in self
+                        .list_status(&target_path, &mount)
+                        .await?
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if index > 0 && index.is_multiple_of(256) {
+                            tokio::task::yield_now().await;
+                        }
+                        children.insert(status.name.clone(), status);
+                    }
+                    children
+                } else {
+                    HashMap::new()
+                };
+                for (index, child) in self
+                    .list_status(&path, &mount)
+                    .await?
+                    .into_iter()
+                    .enumerate()
+                {
+                    if index > 0 && index.is_multiple_of(256) {
+                        tokio::task::yield_now().await;
+                    }
+                    let target_status = target_children.get(&child.name).cloned();
+                    stack.push_back((child, target_status));
+                }
+                continue;
+            }
+
+            let task_target = append_relative_path(&source, &target, &path)?;
+            validate_transfer_target(&status, target_status.as_ref(), &task_target)?;
+            let unchanged =
+                if incremental_load && unchanged_load_target(&status, target_status.as_ref()) {
+                    true
+                } else if incremental_load
+                    && needs_source_status_refresh(&status, target_status.as_ref())
+                {
+                    let current_source_status = self.get_status(&path, &mount).await?;
+                    unchanged_load_target(&current_source_status, target_status.as_ref())
+                } else {
+                    false
+                };
+            if unchanged {
+                skipped_files += 1;
+                skipped_size += status.len;
+                continue;
+            }
+            let task_id = format!("{}_task_{}", job.job_id, tasks.len());
+            let source_read_plan_json = self.source_read_plan_json(&path).await?;
+            total_size += status.len;
+            tasks.push(TransferTaskRecord {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                task_id,
+                attempt_id: 0,
+                source_path: path.clone_uri(),
+                target_path: task_target.clone_uri(),
+                worker_id: 0,
+                worker_session_id: String::new(),
+                source_read_plan_json,
+                report_target_json: String::new(),
+                state: TransferTaskState::Pending,
+                progress: Default::default(),
+                spec_blob: Vec::new(),
+                result_json: String::new(),
+                retry_count: 0,
+                attempt_started_at: 0,
+                last_report_at: 0,
+                stale_deadline_at: 0,
+                updated_at: LocalTime::mills() as i64,
+            });
+
+            if tasks.len() > self.max_tasks_per_transfer {
+                return err_box!(
+                    "Transfer {} files exceeds {}",
+                    job.job_id,
+                    self.max_tasks_per_transfer
+                );
+            }
+        }
+
+        Ok(PlannedTransfer {
+            tasks,
+            total_size,
+            skipped_files,
+            skipped_size,
+            cv_metadata_epoch: None,
+        })
+    }
+
+    /// Plan an explicit file list: `source_path`/`target_path` are the roots,
+    /// and each listed file is mapped by its path relative to the source root.
+    async fn plan_file_list(
+        &self,
+        job: &TransferJobRecord,
+        mount: MountInfo,
+        command: &TransferCommand,
+    ) -> FsResult<PlannedTransfer> {
+        let source = Path::from_str(&job.source_path)?;
+        let target = Path::from_str(&job.target_path)?;
+        if source.is_cv() || !target.is_cv() {
+            return err_box!(
+                "load requires a UFS source and Curvine target: {} -> {}",
+                source.full_path(),
+                target.full_path()
+            );
+        }
+        self.validate_directory_target(&target, &mount).await?;
+        let incremental_load = job.kind == TransferKind::Load && !source.is_cv() && target.is_cv();
+        let mut tasks = Vec::new();
+        let mut total_size = 0;
+        let mut skipped_files = 0;
+        let mut skipped_size = 0;
+
+        let mut seen = HashSet::new();
+        for raw in &command.files {
+            let path = resolve_file_list_path(&source, raw)?;
+            crate::transfer::service::reject_relative_segments(&path)?;
+            if !seen.insert(path.full_path().to_string()) {
+                continue;
+            }
+            let task_target = append_relative_path(&source, &target, &path)?;
+            let status = self.get_status(&path, &mount).await?;
+            if status.is_dir {
+                return err_box!(
+                    "file list entry {} is a directory; list files only",
+                    path.full_path()
+                );
+            }
+            let target_status = if incremental_load {
+                self.get_optional_status(&task_target, &mount).await?
+            } else {
+                None
+            };
+            validate_transfer_target(&status, target_status.as_ref(), &task_target)?;
+            let unchanged =
+                if incremental_load && unchanged_load_target(&status, target_status.as_ref()) {
+                    true
+                } else if incremental_load
+                    && needs_source_status_refresh(&status, target_status.as_ref())
+                {
+                    let current_source_status = self.get_status(&path, &mount).await?;
+                    unchanged_load_target(&current_source_status, target_status.as_ref())
+                } else {
+                    false
+                };
+            if unchanged {
+                skipped_files += 1;
+                skipped_size += status.len;
+                continue;
+            }
+            let task_id = format!("{}_task_{}", job.job_id, tasks.len());
+            let source_read_plan_json = self.source_read_plan_json(&path).await?;
+            total_size += status.len;
+            tasks.push(TransferTaskRecord {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                task_id,
+                attempt_id: 0,
+                source_path: path.clone_uri(),
+                target_path: task_target.clone_uri(),
+                worker_id: 0,
+                worker_session_id: String::new(),
+                source_read_plan_json,
+                report_target_json: String::new(),
+                state: TransferTaskState::Pending,
+                progress: Default::default(),
+                spec_blob: Vec::new(),
+                result_json: String::new(),
+                retry_count: 0,
+                attempt_started_at: 0,
+                last_report_at: 0,
+                stale_deadline_at: 0,
+                updated_at: LocalTime::mills() as i64,
+            });
+            if tasks.len() > self.max_tasks_per_transfer {
+                return err_box!(
+                    "Transfer {} files exceeds {}",
+                    job.job_id,
+                    self.max_tasks_per_transfer
+                );
+            }
+        }
+
+        Ok(PlannedTransfer {
+            tasks,
+            total_size,
+            skipped_files,
+            skipped_size,
+            cv_metadata_epoch: None,
+        })
+    }
+
+    async fn validate_directory_target(&self, target: &Path, mount: &MountInfo) -> FsResult<()> {
+        match self.get_status(target, mount).await {
+            Ok(status) if status.is_dir => Ok(()),
+            Ok(_) => err_box!(
+                "Transfer target {} is a file; refusing to transfer directory into file",
+                target.full_path()
+            ),
+            Err(FsError::FileNotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn transfer_job_info(
+        &self,
+        job: &TransferJobRecord,
+        mount: &MountInfo,
+    ) -> TransferJobInfo {
+        // Scheduler-built tasks come through here with a mount snapshot, which
+        // may not have been through plan_once().
+        let mut mount = mount.clone();
+        self.transfer_defaults.apply(&mut mount.properties);
+        transfer_job_info(job, &mount, &self.client_conf)
+    }
+
+    async fn get_status(&self, path: &Path, mount: &MountInfo) -> FsResult<FileStatus> {
+        let start = Instant::now();
+        if path.is_cv() {
+            let result = self.master_fs.get_status(path).await;
+            record_metadata_operation("cv", "get_status", result.is_ok(), start);
+            result
+        } else {
+            let _permit = self.ufs_limiter.acquire(mount).await?;
+            let result = match self.factory.get_ufs(mount) {
+                Ok(ufs) => ufs.get_status(path).await,
+                Err(err) => Err(err),
+            };
+            record_metadata_operation("ufs", "get_status", result.is_ok(), start);
+            result
+        }
+    }
+
+    async fn get_optional_status(
+        &self,
+        path: &Path,
+        mount: &MountInfo,
+    ) -> FsResult<Option<FileStatus>> {
+        match self.get_status(path, mount).await {
+            Ok(status) => Ok(Some(status)),
+            Err(FsError::FileNotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn list_status(&self, path: &Path, mount: &MountInfo) -> FsResult<Vec<FileStatus>> {
+        let start = Instant::now();
+        if path.is_cv() {
+            let result = self.list_cv_status(path).await;
+            record_metadata_operation("cv", "list_status", result.is_ok(), start);
+            result
+        } else {
+            let _permit = self.ufs_limiter.acquire(mount).await?;
+            let result = match self.factory.get_ufs(mount) {
+                Ok(ufs) => ufs.list_status(path).await,
+                Err(err) => Err(err),
+            };
+            record_metadata_operation("ufs", "list_status", result.is_ok(), start);
+            result
+        }
+    }
+
+    async fn list_cv_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let mut statuses = Vec::new();
+        let mut start_after = None;
+        loop {
+            let page = self
+                .master_fs
+                .list_options(
+                    path,
+                    ListOptions {
+                        limit: Some(CV_LIST_PAGE_SIZE),
+                        start_after: start_after.take(),
+                    },
+                )
+                .await?;
+            let count = page.len();
+            start_after = page.last().map(|status| status.name.clone());
+            statuses.extend(page);
+            if count < CV_LIST_PAGE_SIZE {
+                return Ok(statuses);
+            }
+        }
+    }
+
+    async fn source_read_plan_json(&self, path: &Path) -> FsResult<String> {
+        if !path.is_cv() {
+            return Ok(String::new());
+        }
+        let start = Instant::now();
+        let blocks = self.master_fs.get_block_locations(path).await;
+        record_metadata_operation("cv", "get_block_locations", blocks.is_ok(), start);
+        let blocks = blocks?;
+        serde_json::to_string(&blocks).map_err(|_| {
+            FsError::common(format!(
+                "Unable to prepare the CV read plan for {}",
+                path.full_path()
+            ))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct TransferPlanner {
+    registry: Arc<PlannerRegistry>,
+    context: Arc<PlannerContext>,
+}
+
+impl TransferPlanner {
+    pub fn new(
+        master_fs: CurvineFileSystem,
+        factory: Arc<UfsFactory>,
+        cache: ClusterMetadataCache,
+        client_conf: ClientConf,
+        max_tasks_per_transfer: usize,
+        ufs_max_concurrency_per_endpoint: usize,
+        transfer_defaults: LoadTransferDefaults,
+    ) -> Self {
+        Self {
+            registry: PlannerRegistry::with_load_export(),
+            context: Arc::new(PlannerContext::new(
+                master_fs,
+                factory,
+                cache,
+                client_conf,
+                max_tasks_per_transfer,
+                ufs_max_concurrency_per_endpoint,
+                transfer_defaults,
+            )),
+        }
+    }
+
+    pub fn with_planner_registry(mut self, registry: Arc<PlannerRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    pub async fn plan(&self, job: &TransferJobRecord) -> FsResult<PlannedTransfer> {
+        self.registry.get(job.kind)?.plan(job, &self.context).await
+    }
+
+    pub(crate) fn prepare_task_payload(
+        &self,
+        job: &TransferJobRecord,
+    ) -> FsResult<TaskPayloadBuilder> {
+        self.registry
+            .get(job.kind)?
+            .prepare_task_payload(job, &self.context)
+    }
+
+    pub(crate) fn task_type(&self, kind: TransferKind) -> FsResult<TransferKind> {
+        Ok(self.registry.get(kind)?.task_type(kind))
+    }
+
+    pub fn registry(&self) -> Arc<PlannerRegistry> {
+        self.registry.clone()
+    }
+}
+
+/// Compatibility rules for the existing Load and Export kinds.
+pub struct LoadExportPlanner;
+
+impl LoadExportPlanner {
+    pub const KINDS: &'static [TransferKind] = &[TransferKind::Load, TransferKind::Export];
+}
+
+#[async_trait]
+impl TransferPlannerPlugin for LoadExportPlanner {
+    fn kinds(&self) -> &'static [TransferKind] {
+        Self::KINDS
+    }
+
+    fn validate_options(&self, command: &TransferCommand) -> FsResult<()> {
+        let Some(value) = command.options.get(TransferCommand::REPLICAS_OPTION) else {
+            return Ok(());
+        };
+        if command.kind != TransferKind::Load {
+            return Err(FsError::common(
+                "replicas is supported only for load transfers",
+            ));
+        }
+        match value.parse::<i32>() {
+            Ok(replicas) if replicas > 0 => Ok(()),
+            _ => Err(FsError::common(
+                "transfer replicas must be a positive integer",
+            )),
+        }
+    }
+
+    fn validate_direction(
+        &self,
+        command: &TransferCommand,
+        source: &Path,
+        target: &Path,
+    ) -> FsResult<()> {
+        let load = command.kind == TransferKind::Load;
+        if source.is_cv() != load && target.is_cv() == load {
+            Ok(())
+        } else {
+            Err(FsError::common(format!(
+                "Invalid {:?} direction: source={}, target={}",
+                command.kind, command.source_path, command.target_path
+            )))
+        }
+    }
+
+    fn submit_mount_snapshot(
+        &self,
+        command: &TransferCommand,
+        cache: &ClusterMetadataCache,
+    ) -> FsResult<Option<MountSnapshot>> {
+        let source = Path::from_str(&command.source_path)?;
+        let target = Path::from_str(&command.target_path)?;
+        cache
+            .find_mount_with_refresh(command.kind, &source, &target, |mount| {
+                matches_load_export_mount(command.kind, &source, &target, mount)
+            })
+            .map(Some)
+    }
+
+    fn auto_repair_eligible(&self, kind: TransferKind, state: TransferState) -> bool {
+        kind == TransferKind::Load
+            && matches!(
+                state,
+                TransferState::Completed | TransferState::PartialSuccess
+            )
+    }
+
+    fn task_type(&self, kind: TransferKind) -> TransferKind {
+        if kind == TransferKind::Load {
+            TransferKind::Load
+        } else {
+            TransferKind::Export
+        }
+    }
+
+    async fn plan(
+        &self,
+        job: &TransferJobRecord,
+        context: &PlannerContext,
+    ) -> FsResult<PlannedTransfer> {
+        context.plan_load_export(job).await
+    }
+
+    fn prepare_task_payload(
+        &self,
+        job: &TransferJobRecord,
+        context: &PlannerContext,
+    ) -> FsResult<TaskPayloadBuilder> {
+        let mount = job_mount_snapshot(job, &context.cache)?;
+        let job_info = context.transfer_job_info(job, &mount);
+        let kind = job.kind;
+        Ok(Box::new(move |dispatch| {
+            let task = dispatch.task;
+            let worker = dispatch.worker;
+            legacy_load_task_request(
+                kind,
+                &TransferTaskInfo {
+                    job: job_info.clone(),
+                    task_id: task.task_id.clone(),
+                    worker: worker.address.clone(),
+                    source_path: task.source_path.clone(),
+                    target_path: task.target_path.clone(),
+                    create_time: dispatch.now_ms,
+                    source_read_plan_json: task.source_read_plan_json.clone(),
+                    transfer_report: Some(TransferTaskReportInfo {
+                        run_id: task.run_id,
+                        attempt_id: dispatch.attempt_id,
+                        worker_id: worker.worker_id(),
+                        worker_session_id: worker.worker_session_id.clone(),
+                        report_target: dispatch
+                            .report_endpoints
+                            .first()
+                            .cloned()
+                            .unwrap_or_default(),
+                        report_endpoints: dispatch.report_endpoints.to_vec(),
+                    }),
+                },
+            )
+        }))
+    }
+}
+
+pub(crate) fn matches_load_export_mount(
+    kind: TransferKind,
+    source: &Path,
+    target: &Path,
+    mount: &MountInfo,
+) -> bool {
+    let (ufs, cv) = if kind == TransferKind::Load {
+        (source, target)
+    } else if kind == TransferKind::Export {
+        (target, source)
+    } else {
+        return false;
+    };
+    Path::has_prefix(ufs.display_path(), &mount.ufs_path)
+        && Path::has_prefix(cv.display_path(), &mount.cv_path)
+}
+
+/// `--file-list` entries are relative to the source root unless they carry
+/// their own scheme. Resolve a bare `a.parquet` against `source` before the
+/// containment check; otherwise it would be parsed as a Curvine path.
+pub(crate) fn resolve_file_list_path(source: &Path, raw: &str) -> FsResult<Path> {
+    if raw.contains("://") {
+        Ok(Path::from_str(raw)?)
+    } else {
+        Ok(Path::from_str(format!(
+            "{}/{}",
+            source.full_path().trim_end_matches('/'),
+            raw.trim_start_matches('/')
+        ))?)
+    }
+}
+
+pub(crate) fn unchanged_load_target(source: &FileStatus, target: Option<&FileStatus>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    !target.is_dir && target.is_complete() && target.cv_valid(Some(source))
+}
+
+pub(crate) fn needs_source_status_refresh(
+    source: &FileStatus,
+    target: Option<&FileStatus>,
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    !target.is_dir
+        && target.is_complete()
+        && target.cv_valid(None)
+        && target.len == source.len
+        && target.storage_policy.ufs_mtime != source.mtime
+}
+
+fn validate_transfer_target(
+    source: &FileStatus,
+    target: Option<&FileStatus>,
+    target_path: &Path,
+) -> FsResult<()> {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    if source.is_dir && !target.is_dir {
+        return err_box!(
+            "Transfer target {} is a file; refusing to transfer directory into file",
+            target_path.full_path()
+        );
+    }
+    if !source.is_dir && target.is_dir {
+        return err_box!(
+            "Transfer target {} is a directory; refusing to overwrite directory with file",
+            target_path.full_path()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn transfer_job_info(
+    job: &TransferJobRecord,
+    mount: &MountInfo,
+    client_conf: &ClientConf,
+) -> TransferJobInfo {
+    let command = transfer_command(job).ok();
+    let overwrite = command
+        .as_ref()
+        .map(|command| command.overwrite())
+        .unwrap_or(true);
+    TransferJobInfo {
+        job_id: job.job_id.clone(),
+        source_path: job.source_path.clone(),
+        target_path: job.target_path.clone(),
+        replicas: command
+            .as_ref()
+            .and_then(|command| command.replicas())
+            .or(mount.replicas)
+            .unwrap_or(client_conf.replicas),
+        block_size: mount.block_size.unwrap_or(client_conf.block_size),
+        storage_type: mount.storage_type.unwrap_or(client_conf.storage_type),
+        ttl_ms: mount.ttl_ms,
+        ttl_action: mount.ttl_action,
+        mount_info: mount.clone(),
+        create_time: job.created_at,
+        overwrite: Some(overwrite),
+    }
+}
+
+struct UfsEndpointLimiter {
+    max_per_endpoint: usize,
+    semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl UfsEndpointLimiter {
+    fn new(max_per_endpoint: usize) -> Self {
+        Self {
+            max_per_endpoint,
+            semaphores: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn acquire(&self, mount: &MountInfo) -> FsResult<OwnedSemaphorePermit> {
+        let endpoint = ufs_endpoint_key(mount);
+        let semaphore = {
+            let mut semaphores = self.semaphores.lock();
+            semaphores
+                .entry(endpoint)
+                .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_endpoint)))
+                .clone()
+        };
+        semaphore
+            .acquire_owned()
+            .await
+            .map_err(|_| FsError::common("Transfer planning is stopping; retry shortly"))
+    }
+}
+
+fn ufs_endpoint_key(mount: &MountInfo) -> String {
+    let Ok(path) = Path::from_str(&mount.ufs_path) else {
+        return mount.ufs_path.clone();
+    };
+    match path.scheme() {
+        Some("file") => "file://".to_string(),
+        Some(scheme) => format!("{}://{}", scheme, path.authority().unwrap_or("")),
+        None => mount.ufs_path.clone(),
+    }
+}
+
+fn record_metadata_operation(
+    source: &'static str,
+    operation: &'static str,
+    success: bool,
+    start: Instant,
+) {
+    if let Ok(metrics) = TransferMetrics::get() {
+        metrics.observe_metadata_operation(
+            source,
+            operation,
+            if success { "success" } else { "error" },
+            start.elapsed().as_micros(),
+        );
+    }
+}
+
+pub(crate) fn append_relative_path(
+    source_root: &Path,
+    target_root: &Path,
+    source: &Path,
+) -> FsResult<Path> {
+    let source_root_text = normalized_path_text(source_root);
+    let source_text = normalized_path_text(source);
+    let target_root_text = normalized_path_text(target_root);
+    let source_root_prefix = if source_root_text == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", source_root_text.trim_end_matches('/'))
+    };
+
+    let relative = if source_text == source_root_text {
+        ""
+    } else {
+        source_text
+            .strip_prefix(source_root_prefix.as_str())
+            .ok_or_else(|| {
+                FsError::common(format!(
+                    "Source path {} is not under transfer root {}",
+                    source.full_path(),
+                    source_root.full_path()
+                ))
+            })?
+    };
+
+    let target = if relative.is_empty() {
+        target_root_text
+    } else {
+        format!("{}/{}", target_root_text.trim_end_matches('/'), relative)
+    };
+    Ok(Path::from_str(target)?)
+}
+
+fn transfer_command(job: &TransferJobRecord) -> FsResult<TransferCommand> {
+    serde_json::from_str(&job.command_json).map_err(|_| {
+        FsError::common(format!(
+            "Stored transfer command for job {} is invalid",
+            job.job_id
+        ))
+    })
+}
+
+fn normalized_path_text(path: &Path) -> String {
+    if path.is_cv() {
+        path.path().trim_end_matches('/').to_string()
+    } else {
+        path.full_path().trim_end_matches('/').to_string()
+    }
+}

@@ -18,12 +18,13 @@ use std::sync::Arc;
 
 use axum::error_handling::HandleErrorLayer;
 use axum::http::StatusCode;
+use axum::routing::any;
 use axum::Json;
+use curvine_core_error::CommonResult;
+use curvine_net::net::{InetAddr, NetUtils};
+use curvine_rpc::server::{ServerConf, ServerMonitor, ServerStateListener};
+use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::{error, info};
-use orpc::io::net::{InetAddr, NetUtils};
-use orpc::runtime::{RpcRuntime, Runtime};
-use orpc::server::{ServerConf, ServerMonitor, ServerStateListener};
-use orpc::CommonResult;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tower::ServiceBuilder;
@@ -118,7 +119,7 @@ where
         name: &str,
         bind_addr: &str,
     ) -> CommonResult<()> {
-        use orpc::err_box;
+        use curvine_core_error::err_box;
 
         match listener.wait_startup().await {
             Ok(()) => Ok(()),
@@ -187,12 +188,22 @@ where
 
     async fn serve_listener(&self, listener: TcpListener) -> CommonResult<()> {
         let webui_path = Path::new(WEBUI_DIR);
-        let serve_dir = ServeDir::new(webui_path)
-            .not_found_service(ServeFile::new(webui_path.join("index.html")));
+        // Hashed build assets must keep returning 404 when a file is missing,
+        // so they are served from their own route instead of the SPA fallback.
+        let assets_dir = ServeDir::new(webui_path.join("assets"));
+        // Unknown client-side routes fall back to index.html. `ServeDir::fallback`
+        // keeps the fallback status code, while `not_found_service` would force 404.
+        let serve_dir =
+            ServeDir::new(webui_path).fallback(ServeFile::new(webui_path.join("index.html")));
         let app = self
             .service
             .get_handler()
             .router()
+            .route(
+                "/api/*path",
+                any(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "not found"}))) }),
+            )
+            .nest_service("/assets", assets_dir)
             .fallback_service(serve_dir)
             .layer(
                 ServiceBuilder::new()
